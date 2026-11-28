@@ -14,6 +14,7 @@ import {
   AttachmentBuilder,
 } from 'discord.js';
 import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 
 const token = process.env.DISCORD_TOKEN;
@@ -33,12 +34,55 @@ const COLORS = {
 
 const LABELS = { support: 'Support', buy: 'Buy', admin: 'Admin' };
 
+const TICKET_INTRO = {
+  support: 'Describe what you need help with — a staff member will be with you shortly.',
+  buy: 'Tell us what you want and how much. A staff member will confirm price and stock.',
+  admin: 'Explain the issue and a manager will pick this up.',
+};
+
 const DATA_FILE = './data.json';
 let data = { counters: {}, tickets: {}, open: {} };
 try {
   if (fs.existsSync(DATA_FILE)) data = { ...data, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
 } catch {}
 const saveData = () => fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+
+// ───────────────────────────── shop assets ─────────────────────────────
+
+const ASSET_DIR = './assets';
+const ASSET_SOURCES = {
+  banner:
+    'https://media.discordapp.net/attachments/1576221344604098670/1576301312369229915/assetsbanner.png?ex=6b0c6c7f&is=6b0b1aff&hm=35920d222af8f33d217c40f582ec684a56010608a65e3ec83ec2c8697cd1370a&format=webp&quality=lossless',
+  logo:
+    'https://media.discordapp.net/attachments/1576221344604098670/1576301312688001144/logo.png?ex=6b0c6c7f&is=6b0b1aff&hm=7df0407a8361cd58c31ea29c2534c7636389036a424645f1389a35e187671549&format=webp&quality=lossless',
+};
+
+const assets = { banner: null, logo: null };
+
+async function ensureAsset(key, url) {
+  fs.mkdirSync(ASSET_DIR, { recursive: true });
+
+  const cached = fs.readdirSync(ASSET_DIR).find((f) => f.startsWith(`${key}.`));
+  if (cached) {
+    assets[key] = { buf: fs.readFileSync(path.join(ASSET_DIR, cached)), name: cached };
+  }
+
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 500) throw new Error('empty body');
+    const type = res.headers.get('content-type') ?? '';
+    const ext = type.includes('png') ? '.png' : type.includes('gif') ? '.gif' : '.webp';
+    const name = key + ext;
+    if (cached && cached !== name) fs.rmSync(path.join(ASSET_DIR, cached), { force: true });
+    fs.writeFileSync(path.join(ASSET_DIR, name), buf);
+    assets[key] = { buf, name };
+    console.log(`asset ${key} cached (${buf.length} bytes)`);
+  } catch (err) {
+    console.log(`asset ${key} download failed (${err.message})${assets[key] ? ', using cached copy' : ''}`);
+  }
+}
 
 // ───────────────────────────── vouch engine ─────────────────────────────
 
@@ -113,7 +157,7 @@ const NOTES = {
 
 const VOUCH_EMOJI = ['🔥', '💯', '🙏', '⚡', '✅', '🤝', '🫡', '👑', '🥶'];
 
-// ───────────────────────────── png art ─────────────────────────────
+// ───────────────────────────── png fallback art ─────────────────────────────
 
 const FONT = {
   A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
@@ -232,8 +276,7 @@ const drawText = (rows, text, scale, colour) => {
             const px = x + gx * scale + dx;
             const py = y + gy * scale + dy;
             if (px < 0 || px >= width || py < 0 || py >= height) continue;
-            const idx = (px) * 3;
-            col.copy(rows[py], idx);
+            col.copy(rows[py], px * 3);
           }
         }
       }
@@ -284,12 +327,11 @@ const pickFresh = (pool, key, cap) => {
 
 const weighted = (map) => {
   const keys = Object.keys(map);
-  const weights = keys.map((k) => Number(map[k]));
-  const total = weights.reduce((a, b) => a + b, 0);
+  const total = keys.reduce((a, k) => a + Number(map[k]), 0);
   let roll = Math.random() * total;
-  for (let i = 0; i < keys.length; i++) {
-    roll -= weights[i];
-    if (roll <= 0) return keys[i];
+  for (const key of keys) {
+    roll -= Number(map[key]);
+    if (roll <= 0) return key;
   }
   return keys[keys.length - 1];
 };
@@ -299,18 +341,14 @@ const rapLabel = (v) => (v < 1000 ? `RAP ${v}` : v < 10000 ? `RAP ${(v / 1000).t
 const stars = (r) => '★'.repeat(r) + '☆'.repeat(5 - r);
 
 const nextCategory = () => {
-  const roll = Math.random();
-  if (roll < ROLE_WEIGHTS.seller) {
-    if (recent.cats.slice(-2).every((c) => c === 'rap')) return ['buyer', 'robux'];
+  if (Math.random() < ROLE_WEIGHTS.seller) {
     push('cats', 'rap', 2);
     return ['seller', 'rap'];
   }
-  const kind = weighted(PURCHASE_WEIGHTS);
+  let kind = weighted(PURCHASE_WEIGHTS);
   if (recent.cats.slice(-2).every((c) => c === kind)) {
     const alt = Object.keys(PURCHASE_WEIGHTS).filter((k) => k !== kind);
-    const fixed = choice(alt);
-    push('cats', fixed, 2);
-    return ['buyer', fixed];
+    kind = choice(alt);
   }
   push('cats', kind, 2);
   return ['buyer', kind];
@@ -318,7 +356,7 @@ const nextCategory = () => {
 
 const nextRating = () => {
   let rating = Number(weighted(RATING_WEIGHTS));
-  if (recent.ratings.length >= 2 && recent.ratings.at(-1) === rating && recent.ratings.at(-2) === rating) {
+  if (recent.ratings.slice(-2).every((r) => r === rating)) {
     const alt = [5, 4, 3].filter((r) => r !== rating);
     rating = Number(weighted(Object.fromEntries(alt.map((r) => [r, RATING_WEIGHTS[r]]))));
   }
@@ -326,19 +364,7 @@ const nextRating = () => {
   return rating;
 };
 
-const paymentLine = (price) => {
-  const band = price >= LARGE_TICKET ? 'large' : 'small';
-  const method = pickFresh(Object.keys(PAYMENTS[band]), 'payments', 2);
-  return `${CRYPTO_EMOJI} ${method}`;
-};
-
-const makeUsername = () => {
-  let name = pickFresh(VOUCH_USERNAMES, 'users', 25);
-  const roll = Math.random();
-  if (roll < 0.12) name += rnd(1, 99);
-  else if (roll < 0.18) name += choice(['_', '.', 'x', '__']);
-  return name.slice(0, 80);
-};
+const paymentLine = (price) => `${CRYPTO_EMOJI} ${pickFresh(Object.keys(price >= LARGE_TICKET ? PAYMENTS.large : PAYMENTS.small), 'payments', 2)}`;
 
 const makeNote = (role, rating) => {
   let note = choice(NOTES[role][rating]);
@@ -376,14 +402,43 @@ const demandFor = (value) => {
 };
 
 const rapValue = () => {
-  const tier = weighted(Object.fromEntries(STOCK.rapTiers.map((t, i) => [i, t[2]])));
-  const [lo, hi] = STOCK.rapTiers[Number(tier)];
+  const idx = Number(weighted(Object.fromEntries(STOCK.rapTiers.map((t, i) => [i, t[2]]))));
+  const [lo, hi] = STOCK.rapTiers[idx];
   return rnd(lo, hi);
 };
 
 const stampNow = () => {
   const d = new Date();
   return `Today at ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+
+const artFiles = (category) => {
+  const files = [];
+  let thumb;
+  let image;
+
+  if (assets.logo) {
+    files.push(new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }));
+    thumb = `attachment://${assets.logo.name}`;
+  }
+  if (assets.banner) {
+    files.push(new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }));
+    image = `attachment://${assets.banner.name}`;
+  }
+
+  const meta = CATEGORIES[category];
+  if (!thumb) {
+    const name = `badge-${category}.png`;
+    files.push(new AttachmentBuilder(makeBadge(meta.badge, meta.top, meta.bottom), { name }));
+    thumb = `attachment://${name}`;
+  }
+  if (!image) {
+    const name = `banner-${category}.png`;
+    files.push(new AttachmentBuilder(makeBanner(meta.banner, meta.top, meta.bottom), { name }));
+    image = `attachment://${name}`;
+  }
+
+  return { files, thumb, image };
 };
 
 const buildVouch = () => {
@@ -431,35 +486,18 @@ const buildVouch = () => {
     footer = `🤖 Rohubb • Thank you for selling • ${when}`;
   }
 
-  const embed = new EmbedBuilder()
-    .setColor(0xffffff)
-    .setTitle(title)
-    .setFooter({ text: footer });
-
+  const embed = new EmbedBuilder().setColor(0xffffff).setTitle(title).setFooter({ text: footer });
   for (const [name, value, pill] of fields) {
     embed.addFields({ name, value: pill ? `\`${value}\`` : value });
   }
 
-  const meta = CATEGORIES[category];
-  const badgeName = `badge-${category}.png`;
-  const bannerName = `banner-${category}.png`;
-
-  const files = [
-    new AttachmentBuilder(makeBadge(meta.badge, meta.top, meta.bottom), { name: badgeName }),
-    new AttachmentBuilder(makeBanner(meta.banner, meta.top, meta.bottom), { name: bannerName }),
-  ];
-
-  embed.setThumbnail(`attachment://${badgeName}`);
-  embed.setImage(`attachment://${bannerName}`);
+  const { files, thumb, image } = artFiles(category);
+  embed.setThumbnail(thumb).setImage(image);
 
   return { embed, files, number, note, rating };
 };
 
-const PACES = {
-  slow: [600, 3300],
-  normal: [90, 420],
-  fast: [12, 45],
-};
+const PACES = { slow: [600, 3300], normal: [90, 420], fast: [12, 45] };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const vouchJobs = new Set();
 
@@ -537,8 +575,11 @@ const base = (title, color) =>
 
 client.once('ready', async () => {
   console.log(`online as ${client.user.tag}`);
+  await rest.put(Routes.applicationCommands(client.user.id), { body: [] }).catch(() => {});
   await rest.put(Routes.applicationGuildCommands(client.user.id, GUILD_ID), { body: commands });
   console.log('commands registered');
+  await ensureAsset('banner', ASSET_SOURCES.banner);
+  await ensureAsset('logo', ASSET_SOURCES.logo);
 });
 
 client.on('interactionCreate', async (i) => {
@@ -549,18 +590,17 @@ client.on('interactionCreate', async (i) => {
     if (i.commandName === 'vouch') {
       if (!i.memberPermissions?.has(ADMIN)) {
         return i.reply({
-          content:
-            'This one is for customers only.\nOpen a ticket with `/panel`, buy something and your vouch gets posted here.',
+          content: '**This channel is for customers.**\n\nBuy something and your order gets posted here.\n\n-# Open a ticket with `/panel` to order',
           flags: MessageFlags.Ephemeral,
         });
       }
       if (vouchJobs.has(i.channelId)) {
-        return i.reply({ content: 'Already posting vouches in this channel.', flags: MessageFlags.Ephemeral });
+        return i.reply({ content: 'Already posting vouches here.', flags: MessageFlags.Ephemeral });
       }
       const amount = i.options.getInteger('amount');
       const pace = i.options.getString('pace') ?? 'normal';
       await i.reply({
-        content: `Posting **${amount}** vouch${amount === 1 ? '' : 'es'} · pace **${pace}**`,
+        content: `Posting **${amount}** vouch${amount === 1 ? '' : 'es'} · **${pace}**`,
         flags: MessageFlags.Ephemeral,
       });
       runVouches(i.channel, amount, pace);
@@ -702,7 +742,7 @@ async function runVouches(channel, amount, pace) {
   try {
     for (let n = 0; n < amount; n++) {
       if (n > 0) await sleep(rnd(lo, hi) * 1000);
-      const { embed, files, number, note, rating } = buildVouch();
+      const { embed, files, number, rating, note } = buildVouch();
       await channel.send({ embeds: [embed], files }).catch((e) => console.error(number, e.message));
       console.log(`vouch #${number} ${rating}/5 ${note}`);
     }
@@ -779,25 +819,17 @@ async function handleButton(i) {
 
   const intro = new EmbedBuilder()
     .setColor(COLORS[type])
-    .setTitle(`# ${uid}`)
-    .setDescription(
-      [
-        `Hey ${i.user}, thanks for opening a **${LABELS[type]}** ticket.`,
-        '',
-        'Describe your issue and a staff member will be with you shortly.',
-        '',
-        '-# Close this ticket with the button below when it is resolved.',
-      ].join('\n')
-    )
-    .setFooter({ text: `ROHUBB • ${uid}` })
+    .setAuthor({ name: `${LABELS[type]} · ${uid}` })
+    .setDescription(`${TICKET_INTRO[type]}\n\n-# Opened by ${i.user} · close with the button below`)
+    .setFooter({ text: 'ROHUBB' })
     .setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('ticket:close').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('ticket:close').setLabel('Close').setEmoji('🔒').setStyle(ButtonStyle.Secondary)
   );
 
   await channel.send({ content: `${i.user}`, embeds: [intro], components: [row] });
-  await i.editReply(`Ticket created: ${channel}`);
+  await i.editReply(`Opened ${channel}`);
 
   await log(
     base('Ticket Opened', COLORS.ok).addFields(
@@ -811,15 +843,15 @@ async function handleButton(i) {
 
 async function closeTicket(i) {
   const info = data.open[i.channelId];
-  if (!info) return i.reply({ content: 'This is not a tracked ticket.', flags: MessageFlags.Ephemeral });
+  if (!info) return i.reply({ content: 'Not a tracked ticket.', flags: MessageFlags.Ephemeral });
 
   const isOwner = info.userId === i.user.id;
   const isAdmin = i.member.permissions.has(PermissionFlagsBits.Administrator);
   if (!isOwner && !isAdmin) {
-    return i.reply({ content: 'Only the ticket owner or an admin can close this.', flags: MessageFlags.Ephemeral });
+    return i.reply({ content: 'Only the owner or an admin can close this.', flags: MessageFlags.Ephemeral });
   }
 
-  await i.reply({ content: 'Closing ticket…' });
+  await i.reply({ content: `Closing \`${info.uid}\`…` });
 
   const record = data.tickets[info.uid] ?? {};
   record.closedAt = Date.now();

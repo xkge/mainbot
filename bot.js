@@ -43,6 +43,18 @@ const TICKET_INTRO = {
   admin: 'Explain the issue and a manager will pick this up as soon as possible.',
 };
 
+const DEGRADE = {
+  1: "You're so useless, {user}",
+  2: 'Such a bad boy, {user}, such a bad boy.',
+  3: 'Mhm mommy might have to punish you for that, you pathetic fucking puppy, {user}',
+};
+
+const PRAISE = {
+  1: 'You did very good, {user}!',
+  2: "I'm so proud of you {user}, you did so good!",
+  3: "Mhm mommy's so proud of you {user}, you've been such a good boy!",
+};
+
 const DATA_FILE = './data.json';
 let data = { counters: {}, tickets: {}, open: {} };
 try {
@@ -88,6 +100,13 @@ async function ensureAsset(key, url) {
 }
 
 const assetUrl = (key) => (assets[key] ? `attachment://${assets[key].name}` : null);
+
+const assetFiles = () => {
+  const files = [];
+  if (assets.logo) files.push(new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }));
+  if (assets.banner) files.push(new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }));
+  return files;
+};
 
 // ───────────────────────────── vouch engine ─────────────────────────────
 
@@ -546,8 +565,22 @@ const commands = [
 
   new SlashCommandBuilder()
     .setName('message')
-    .setDescription('Copy a message exactly (raw text)')
+    .setDescription('Repost a message, fully')
     .addStringOption((o) => o.setName('message_id').setDescription('Message ID').setRequired(true))
+    .setDefaultMemberPermissions(ADMIN),
+
+  new SlashCommandBuilder()
+    .setName('degrade')
+    .setDescription('Degrade someone')
+    .addUserOption((o) => o.setName('user').setDescription('Who').setRequired(true))
+    .addIntegerOption((o) => o.setName('level').setDescription('1-3').setRequired(true))
+    .setDefaultMemberPermissions(ADMIN),
+
+  new SlashCommandBuilder()
+    .setName('praise')
+    .setDescription('Praise someone')
+    .addUserOption((o) => o.setName('user').setDescription('Who').setRequired(true))
+    .addIntegerOption((o) => o.setName('level').setDescription('1-3').setRequired(true))
     .setDefaultMemberPermissions(ADMIN),
 
   new SlashCommandBuilder()
@@ -593,41 +626,22 @@ client.on('guildMemberAdd', async (member) => {
   await member.roles.add(MEMBER_ROLE_ID).catch((e) => console.log(`autorole failed: ${e.message}`));
 });
 
-client.on('messageCreate', async (msg) => {
-  if (msg.guildId !== GUILD_ID) return;
-  if (!msg.embeds.length) return;
-
-  const isWebhook = Boolean(msg.webhookId);
-  const isAdmin = msg.member?.permissions.has(ADMIN);
-  if (msg.author.bot && !isWebhook) return;
-  if (!isWebhook && !isAdmin) return;
-  if (!assets.logo || !assets.banner) return;
-
-  const embeds = msg.embeds.map((raw) => {
-    const embed = EmbedBuilder.from(raw);
-    embed.setThumbnail(assetUrl('logo'));
-    embed.setImage(assetUrl('banner'));
-    return embed;
-  });
-
-  const files = [
-    new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }),
-    new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }),
-  ];
-
-  try {
-    await msg.channel.send({ content: msg.content || undefined, embeds, files, allowedMentions: { parse: [] } });
-    await msg.delete().catch(() => {});
-  } catch (err) {
-    console.log(`decorate failed: ${err.message}`);
-  }
-});
-
 client.on('interactionCreate', async (i) => {
   try {
     if (i.isStringSelectMenu()) return handleSelect(i);
     if (i.isButton()) return handleButton(i);
     if (!i.isChatInputCommand()) return;
+
+    if (i.commandName === 'degrade' || i.commandName === 'praise') {
+      const user = i.options.getUser('user');
+      const level = i.options.getInteger('level');
+      if (level < 1 || level > 3) {
+        return i.reply({ content: 'Type a number from 1-3.', flags: MessageFlags.Ephemeral });
+      }
+      const table = i.commandName === 'degrade' ? DEGRADE : PRAISE;
+      await i.reply({ content: table[level].replace('{user}', `${user}`), allowedMentions: { parse: ['users'] } });
+      return;
+    }
 
     if (i.commandName === 'vouch') {
       if (!i.memberPermissions?.has(ADMIN)) {
@@ -757,17 +771,13 @@ client.on('interactionCreate', async (i) => {
           .setCustomId('ticket:select')
           .setPlaceholder('Select a category')
           .addOptions(
-            { label: 'Support', value: 'support', emoji: '✉️', description: 'General support, questions, guidance' },
-            { label: 'Buy', value: 'buy', emoji: '💰', description: 'Purchasing or questions regarding purchasing' },
-            { label: 'Admin', value: 'admin', emoji: '🛠️', description: 'Admin only support, bug reports, private questions' }
+            { label: 'Support', value: 'support', emoji: { id: '1576377047440298064' }, description: 'General support, questions, guidance' },
+            { label: 'Buy', value: 'buy', emoji: { id: '1576377007057539143' }, description: 'Purchasing or questions regarding purchasing' },
+            { label: 'Admin', value: 'admin', emoji: { id: '1576377543819399280' }, description: 'Admin only support, bug reports, private questions' }
           )
       );
 
-      const files = [];
-      if (assets.logo) files.push(new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }));
-      if (assets.banner) files.push(new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }));
-
-      await i.channel.send({ embeds: [embed], components: [menu], files });
+      await i.channel.send({ embeds: [embed], components: [menu], files: assetFiles() });
       await i.editReply('Panel sent.');
       return;
     }
@@ -776,15 +786,30 @@ client.on('interactionCreate', async (i) => {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
       const id = i.options.getString('message_id').trim();
       const found = await findMessage(i.guild, i.channel, id);
-      if (!found) return i.editReply('Message not found in this server.');
+      if (!found) return i.editReply('Message not found.');
 
-      const parts = [];
-      if (found.content) parts.push('````\n' + found.content + '\n````');
-      if (found.attachments.size) parts.push(found.attachments.map((a) => a.url).join('\n'));
-      if (found.embeds.length) parts.push('-# This message also has embeds, not copied.');
-      if (!parts.length) parts.push('-# Message is empty.');
+      const embeds = found.embeds.map((raw) => {
+        const embed = EmbedBuilder.from(raw);
+        if (assets.logo) embed.setThumbnail(assetUrl('logo'));
+        if (assets.banner) embed.setImage(assetUrl('banner'));
+        return embed;
+      });
 
-      await i.editReply({ content: parts.join('\n\n').slice(0, 1900) });
+      const files = embeds.length ? assetFiles() : [];
+
+      for (const att of found.attachments.values()) {
+        const res = await fetch(att.url).catch(() => null);
+        if (!res || !res.ok) continue;
+        files.push(new AttachmentBuilder(Buffer.from(await res.arrayBuffer()), { name: att.name }));
+      }
+
+      await i.channel.send({
+        content: found.content || undefined,
+        embeds,
+        files,
+        allowedMentions: { parse: [] },
+      });
+      await i.editReply('Reposted.');
       return;
     }
   } catch (err) {

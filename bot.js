@@ -537,7 +537,7 @@ const base = (title, color) =>
 
 client.once('ready', async () => {
   console.log(`online as ${client.user.tag}`);
-  await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+  await rest.put(Routes.applicationGuildCommands(client.user.id, GUILD_ID), { body: commands });
   console.log('commands registered');
 });
 

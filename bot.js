@@ -9,6 +9,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  StringSelectMenuBuilder,
   ChannelType,
   MessageFlags,
   AttachmentBuilder,
@@ -20,6 +21,7 @@ import zlib from 'node:zlib';
 const token = process.env.DISCORD_TOKEN;
 const LOG_CHANNEL_ID = '1576276587299475476';
 const GUILD_ID = '1569401871158870016';
+const MEMBER_ROLE_ID = '1569782700062015558';
 
 const ADMIN = PermissionFlagsBits.Administrator;
 
@@ -33,11 +35,12 @@ const COLORS = {
 };
 
 const LABELS = { support: 'Support', buy: 'Buy', admin: 'Admin' };
+const ICONS = { support: '✉️', buy: '💰', admin: '🛠️' };
 
 const TICKET_INTRO = {
-  support: 'Describe what you need help with — a staff member will be with you shortly.',
-  buy: 'Tell us what you want and how much. A staff member will confirm price and stock.',
-  admin: 'Explain the issue and a manager will pick this up.',
+  support: 'Describe your request in as much detail as you can. Screenshots and message links help a lot.',
+  buy: 'Tell us exactly what you want and how much. A staff member will confirm the price and stock.',
+  admin: 'Explain the issue and a manager will pick this up as soon as possible.',
 };
 
 const DATA_FILE = './data.json';
@@ -52,9 +55,9 @@ const saveData = () => fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2)
 const ASSET_DIR = './assets';
 const ASSET_SOURCES = {
   banner:
-    'https://media.discordapp.net/attachments/1576221344604098670/1576301312369229915/assetsbanner.png?ex=6b0c6c7f&is=6b0b1aff&hm=35920d222af8f33d217c40f582ec684a56010608a65e3ec83ec2c8697cd1370a&format=webp&quality=lossless',
+    'https://media.discordapp.net/attachments/1576203607806714027/1576215142142713989/assetsbanner.png?ex=6b0c1c3e&is=6b0acabe&hm=3c99264d7fcbebe634ab1c56d9358e5642706d4acb6f3275d7c2f20b08549f0d&format=webp&quality=lossless',
   logo:
-    'https://media.discordapp.net/attachments/1576221344604098670/1576301312688001144/logo.png?ex=6b0c6c7f&is=6b0b1aff&hm=7df0407a8361cd58c31ea29c2534c7636389036a424645f1389a35e187671549&format=webp&quality=lossless',
+    'https://media.discordapp.net/attachments/1576203607806714027/1576215125940109422/logo.png?ex=6b0c1c3a&is=6b0acaba&hm=12bfa9dcea39dcb7658bfac0af5582712024d519e0b9bf79dc2c282945c67be0&format=webp&quality=lossless',
 };
 
 const assets = { banner: null, logo: null };
@@ -83,6 +86,8 @@ async function ensureAsset(key, url) {
     console.log(`asset ${key} download failed (${err.message})${assets[key] ? ', using cached copy' : ''}`);
   }
 }
+
+const assetUrl = (key) => (assets[key] ? `attachment://${assets[key].name}` : null);
 
 // ───────────────────────────── vouch engine ─────────────────────────────
 
@@ -364,7 +369,8 @@ const nextRating = () => {
   return rating;
 };
 
-const paymentLine = (price) => `${CRYPTO_EMOJI} ${pickFresh(Object.keys(price >= LARGE_TICKET ? PAYMENTS.large : PAYMENTS.small), 'payments', 2)}`;
+const paymentLine = (price) =>
+  `${CRYPTO_EMOJI} ${pickFresh(Object.keys(price >= LARGE_TICKET ? PAYMENTS.large : PAYMENTS.small), 'payments', 2)}`;
 
 const makeNote = (role, rating) => {
   let note = choice(NOTES[role][rating]);
@@ -419,11 +425,11 @@ const artFiles = (category) => {
 
   if (assets.logo) {
     files.push(new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }));
-    thumb = `attachment://${assets.logo.name}`;
+    thumb = assetUrl('logo');
   }
   if (assets.banner) {
     files.push(new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }));
-    image = `attachment://${assets.banner.name}`;
+    image = assetUrl('banner');
   }
 
   const meta = CATEGORIES[category];
@@ -563,7 +569,7 @@ const commands = [
 ].map((c) => c.toJSON());
 
 const rest = new REST({ version: '10' }).setToken(token);
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 
 const log = async (embed) => {
   const ch = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
@@ -582,8 +588,44 @@ client.once('ready', async () => {
   await ensureAsset('logo', ASSET_SOURCES.logo);
 });
 
+client.on('guildMemberAdd', async (member) => {
+  if (member.guild.id !== GUILD_ID) return;
+  await member.roles.add(MEMBER_ROLE_ID).catch((e) => console.log(`autorole failed: ${e.message}`));
+});
+
+client.on('messageCreate', async (msg) => {
+  if (msg.guildId !== GUILD_ID) return;
+  if (!msg.embeds.length) return;
+
+  const isWebhook = Boolean(msg.webhookId);
+  const isAdmin = msg.member?.permissions.has(ADMIN);
+  if (msg.author.bot && !isWebhook) return;
+  if (!isWebhook && !isAdmin) return;
+  if (!assets.logo || !assets.banner) return;
+
+  const embeds = msg.embeds.map((raw) => {
+    const embed = EmbedBuilder.from(raw);
+    embed.setThumbnail(assetUrl('logo'));
+    embed.setImage(assetUrl('banner'));
+    return embed;
+  });
+
+  const files = [
+    new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }),
+    new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }),
+  ];
+
+  try {
+    await msg.channel.send({ content: msg.content || undefined, embeds, files, allowedMentions: { parse: [] } });
+    await msg.delete().catch(() => {});
+  } catch (err) {
+    console.log(`decorate failed: ${err.message}`);
+  }
+});
+
 client.on('interactionCreate', async (i) => {
   try {
+    if (i.isStringSelectMenu()) return handleSelect(i);
     if (i.isButton()) return handleButton(i);
     if (!i.isChatInputCommand()) return;
 
@@ -684,31 +726,48 @@ client.on('interactionCreate', async (i) => {
 
     if (i.commandName === 'panel') {
       await i.deferReply({ flags: MessageFlags.Ephemeral });
+
       const embed = new EmbedBuilder()
         .setColor(0x2b2d31)
-        .setTitle('ROHUBB — Support Desk')
         .setDescription(
           [
-            '# 🎟️ Ticket',
+            '# Rohub - Tickets',
             '',
-            'Pick the category that fits your request. A private channel gets created just for you.',
+            '*Pick the correct category, that way we can assist you properly!*',
             '',
-            '**📘 Support** — questions, help, anything broken',
-            '**🛒 Buy** — prices, stock, placing an order',
-            '**🛡️ Admin** — escalations, refunds, reports',
             '',
-            '-# One ticket at a time please. Close it with the button inside when you are done.',
+            '> :envelope: **SUPPORT** - For general support, questions, guidance, anything.',
+            '',
+            '',
+            '> :money_with_wings: **BUY** - For purchasing or questions regarding purchasing.',
+            '',
+            '',
+            '> :tools: **ADMIN** - For admin only support, bug reporting, private questions.',
+            '',
+            '',
+            '___Please stick to one ticket at a time!___',
           ].join('\n')
-        )
-        .setFooter({ text: 'ROHUBB' });
+        );
 
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('ticket:support').setLabel('Support').setEmoji('📘').setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId('ticket:buy').setLabel('Buy').setEmoji('🛒').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('ticket:admin').setLabel('Admin').setEmoji('🛡️').setStyle(ButtonStyle.Danger)
+      if (assets.logo) embed.setThumbnail(assetUrl('logo'));
+      if (assets.banner) embed.setImage(assetUrl('banner'));
+
+      const menu = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId('ticket:select')
+          .setPlaceholder('Select a category')
+          .addOptions(
+            { label: 'Support', value: 'support', emoji: '✉️', description: 'General support, questions, guidance' },
+            { label: 'Buy', value: 'buy', emoji: '💰', description: 'Purchasing or questions regarding purchasing' },
+            { label: 'Admin', value: 'admin', emoji: '🛠️', description: 'Admin only support, bug reports, private questions' }
+          )
       );
 
-      await i.channel.send({ embeds: [embed], components: [row] });
+      const files = [];
+      if (assets.logo) files.push(new AttachmentBuilder(assets.logo.buf, { name: assets.logo.name }));
+      if (assets.banner) files.push(new AttachmentBuilder(assets.banner.buf, { name: assets.banner.name }));
+
+      await i.channel.send({ embeds: [embed], components: [menu], files });
       await i.editReply('Panel sent.');
       return;
     }
@@ -763,11 +822,16 @@ async function findMessage(guild, currentChannel, id) {
   return null;
 }
 
+async function handleSelect(i) {
+  if (i.customId !== 'ticket:select') return;
+  await openTicket(i, i.values[0]);
+}
+
 async function handleButton(i) {
   if (i.customId === 'ticket:close') return closeTicket(i);
-  if (!i.customId.startsWith('ticket:')) return;
+}
 
-  const type = i.customId.split(':')[1];
+async function openTicket(i, type) {
   if (!LABELS[type]) return;
 
   await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -819,13 +883,25 @@ async function handleButton(i) {
 
   const intro = new EmbedBuilder()
     .setColor(COLORS[type])
-    .setAuthor({ name: `${LABELS[type]} · ${uid}` })
-    .setDescription(`${TICKET_INTRO[type]}\n\n-# Opened by ${i.user} · close with the button below`)
+    .setDescription(
+      [
+        `### ${ICONS[type]} ${LABELS[type]} · \`${uid}\``,
+        '',
+        `Hey ${i.user}, thanks for opening a ticket.`,
+        '',
+        TICKET_INTRO[type],
+        '',
+        '**Before you close it:**',
+        '-# Make sure everything is sorted, and leave the order details in here.',
+        '',
+        '-# Close with the button below when you are done.',
+      ].join('\n')
+    )
     .setFooter({ text: 'ROHUBB' })
     .setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('ticket:close').setLabel('Close').setEmoji('🔒').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('ticket:close').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Secondary)
   );
 
   await channel.send({ content: `${i.user}`, embeds: [intro], components: [row] });
